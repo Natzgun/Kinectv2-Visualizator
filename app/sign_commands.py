@@ -17,6 +17,21 @@ def features(hand):
     return points / scale
 
 
+def palm_features(hand):
+    """Project 3D landmarks into the hand's local palm frame (rotation-invariant)."""
+    centered = features(hand)
+    y_axis = centered[9] / np.linalg.norm(centered[9])
+    across = centered[5] - centered[17]
+    z_raw = np.cross(across, y_axis)
+    z_norm = float(np.linalg.norm(z_raw))
+    if z_norm < 1e-6:
+        return centered
+    z_axis = z_raw / z_norm
+    x_axis = np.cross(y_axis, z_axis)
+    basis = np.stack((x_axis, y_axis, z_axis), axis=1)
+    return centered @ basis
+
+
 class Templates:
     def __init__(self, path):
         self.path = Path(path)
@@ -32,14 +47,16 @@ class Templates:
                 for sample in samples:
                     if not isinstance(sample, dict) or sample.get("side") not in ("Left", "Right"):
                         raise ValueError("Invalid template handedness")
+                    if sample.get("frame") not in (None, "camera", "palm"):
+                        raise ValueError("Invalid template frame")
                     points = np.asarray(sample.get("points"), dtype=float)
                     if points.shape != (21, 3) or not np.isfinite(points).all():
                         raise ValueError("Invalid template coordinates")
 
     def add(self, profile, letter, hand):
-        sample = features(hand).tolist()
+        sample = palm_features(hand).tolist()
         samples = self.data.setdefault(profile, {}).setdefault(letter, [])
-        samples.append({"side": hand["handedness"], "points": sample})
+        samples.append({"side": hand["handedness"], "frame": "palm", "points": sample})
         del samples[:-30]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
@@ -47,11 +64,16 @@ class Templates:
         temporary.replace(self.path)
 
     def recognize(self, profile, hand):
-        vector = features(hand)
+        camera_vector = features(hand)
+        palm_vector = palm_features(hand)
         distances = []
         for letter, samples in self.data.get(profile, {}).items():
-            matches = [float(np.sqrt(np.mean((vector - np.asarray(s["points"])) ** 2)))
-                       for s in samples if s["side"] == hand["handedness"]]
+            matches = [
+                float(np.sqrt(np.mean(
+                    ((palm_vector if s.get("frame") == "palm" else camera_vector) - np.asarray(s["points"])) ** 2
+                )))
+                for s in samples if s["side"] == hand["handedness"]
+            ]
             if len(matches) >= 3:
                 distances.append((min(matches), letter))
         distances.sort()
@@ -100,10 +122,14 @@ class ActionRegistry:
     def __init__(self, handlers):
         self.handlers = handlers
         self.bindings = {"N": "browser", "T": "terminal"}
+        for letter, action in (("C", "calculator"), ("E", "editor"), ("F", "files"), ("V", "vscode")):
+            if action in handlers:
+                self.bindings[letter] = action
 
     def execute(self, letter):
         action = self.bindings.get(letter)
         if action is None:
             return "No action assigned"
-        self.handlers[action]()
-        return f"Executed: {action}"
+        # Asynchronous handlers (smart devices) may return their own status text.
+        result = self.handlers[action]()
+        return result if isinstance(result, str) else f"Executed: {action}"

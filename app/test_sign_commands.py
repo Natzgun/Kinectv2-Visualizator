@@ -45,3 +45,41 @@ class CommandTests(unittest.TestCase):
         light.assert_called_once_with()
         registry.execute("Z")
         light.assert_called_once_with()
+
+    def test_default_app_bindings_only_include_available_handlers(self):
+        calculator = Mock()
+        registry = ActionRegistry({"calculator": calculator})
+        self.assertEqual(registry.bindings["C"], "calculator")
+        self.assertNotIn("F", registry.bindings)
+        registry.execute("C")
+        calculator.assert_called_once_with()
+
+    def test_palm_frame_templates_recognize_hand_rotated_off_angle(self):
+        # Build a realistic non-collinear 3D hand pose.
+        base = np.zeros((21, 3), dtype=float)
+        base[5] = [-0.04, 0.08, 0.0]   # index MCP
+        base[9] = [0.00, 0.09, 0.0]    # middle MCP
+        base[17] = [0.04, 0.07, 0.0]   # pinky MCP
+        for idx in range(1, 21):
+            if idx not in (5, 9, 17):
+                base[idx] = [(idx % 5 - 2) * 0.02, 0.03 + idx * 0.006, 0.01 * (idx % 3)]
+
+        def rotate_y(pts, degrees):
+            rad = np.deg2rad(degrees)
+            rot = np.array([
+                [np.cos(rad), 0.0, np.sin(rad)],
+                [0.0, 1.0, 0.0],
+                [-np.sin(rad), 0.0, np.cos(rad)],
+            ])
+            return (pts @ rot.T).tolist()
+
+        frontal = {"world_landmarks": base.tolist(), "handedness": "Right"}
+        side_45 = {"world_landmarks": rotate_y(base, 45), "handedness": "Right"}
+        side_90 = {"world_landmarks": rotate_y(base, 90), "handedness": "Right"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            templates = Templates(Path(directory) / "templates.json")
+            for _ in range(3):
+                templates.add("LSP", "P", frontal)
+            self.assertEqual(templates.recognize("LSP", side_45), "P")
+            self.assertEqual(templates.recognize("LSP", side_90), "P")
